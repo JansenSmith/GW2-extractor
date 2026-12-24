@@ -8,17 +8,25 @@ Row layout, used throughout:
 """
 
 import unittest
+from unittest import mock
+
+from requests.exceptions import HTTPError
 
 from .harness import (ACCOUNT_NAME, BANK, CHARACTERS, CURRENCIES, ECTO, ETERNITY,
-                      MATERIALS, MINI, SHARED, SHINY, SHINY_NAME, SPINEGUARD,
+                      GEM_RATE, MATERIALS, MINI, SHARED, SHINY, SHINY_NAME, SPINEGUARD,
                       TRANSFORM, WALLET, extractor, items_dict, prices_dict)
 
 ACCOUNT, CHARACTER, AMOUNT, ITEM_ID, ITEM_NAME, VALUE, SOURCE, DESCRIPTION = range(8)
 
 build_rows = extractor.build_rows
 item_value = extractor.item_value
+currency_value = extractor.currency_value
 format_coin = extractor.format_coin
 wallet_first = extractor.wallet_first
+
+COIN = extractor.COIN_CURRENCY_ID
+GEM = extractor.GEM_CURRENCY_ID
+KARMA = 2
 
 
 def inv_groups():
@@ -32,7 +40,7 @@ def char_invs():
 
 
 def rows(item_ids=(), dump_all=False, with_wallet=False, groups=None, chars=None,
-         hide_empty=False):
+         hide_empty=False, gem_rate=GEM_RATE):
     """build_rows with the filter wired the way main() wires it."""
     item_ids = list(item_ids)
     id_filter = set(item_ids) if (item_ids and not dump_all) else None
@@ -44,6 +52,7 @@ def rows(item_ids=(), dump_all=False, with_wallet=False, groups=None, chars=None
         id_filter=id_filter, dump_all=dump_all,
         wallet=WALLET if with_wallet else None,
         currencies=list(CURRENCIES.values()) if with_wallet else None,
+        gem_rate=gem_rate if with_wallet else None,
         hide_empty=hide_empty,
     )
 
@@ -106,11 +115,45 @@ class WalletTest(unittest.TestCase):
         out = [r for r in rows(with_wallet=True) if r[CHARACTER].endswith('.wallet')]
         self.assertEqual(len(out), len(CURRENCIES))
 
-    def test_currency_rows_carry_no_value(self):
-        for r in rows(with_wallet=True):
-            if r[CHARACTER].endswith('.wallet'):
-                self.assertEqual(r[VALUE], '')
-                self.assertEqual(r[SOURCE], extractor.NO_VALUE_SOURCE)
+    def test_currencies_without_a_live_number_stay_blank(self):
+        # His decision, 2026-12-23: "where there is no trading post value et al, simply
+        # blank". Karma and Research Note have no number anywhere the API publishes.
+        out = {r[ITEM_ID]: (r[VALUE], r[SOURCE]) for r in rows(with_wallet=True)
+               if r[CHARACTER].endswith('.wallet')}
+        self.assertEqual(out[KARMA], ('', extractor.NO_VALUE_SOURCE))
+        self.assertEqual(out[SPINEGUARD], ('', extractor.NO_VALUE_SOURCE))
+
+    def test_coin_is_worth_a_ten_thousandth_of_a_gold(self):
+        out = {r[ITEM_ID]: (r[VALUE], r[SOURCE]) for r in rows(with_wallet=True)
+               if r[CHARACTER].endswith('.wallet')}
+        self.assertEqual(out[COIN], (format_coin(1), 'Coin'))
+
+    def test_coin_amount_times_value_is_her_gold(self):
+        # The whole point of the per-unit rule: 123456 copper is 12.3456 gold.
+        out = {r[ITEM_ID]: r for r in rows(with_wallet=True)
+               if r[CHARACTER].endswith('.wallet')}
+        coin = out[COIN]
+        self.assertAlmostEqual(coin[AMOUNT] * float(coin[VALUE]), 12.3456, places=4)
+
+    def test_gem_carries_the_exchange_rate(self):
+        out = {r[ITEM_ID]: (r[VALUE], r[SOURCE]) for r in rows(with_wallet=True)
+               if r[CHARACTER].endswith('.wallet')}
+        self.assertEqual(out[GEM], (format_coin(GEM_RATE), 'Exchange'))
+
+    def test_gem_is_blank_when_the_rate_is_missing(self):
+        # A failed exchange call means a blank gem row, not a crash and not a guess.
+        out = {r[ITEM_ID]: (r[VALUE], r[SOURCE])
+               for r in rows(with_wallet=True, gem_rate=None)
+               if r[CHARACTER].endswith('.wallet')}
+        self.assertEqual(out[GEM], ('', extractor.NO_VALUE_SOURCE))
+        self.assertEqual(out[COIN], (format_coin(1), 'Coin'))
+
+    def test_wallet_sources_never_claim_the_trading_post(self):
+        # She has to be able to tell a wallet number from a listing. Neither of the two
+        # filled rows may read 'TP' or 'Vendor'.
+        sources = {r[SOURCE] for r in rows(with_wallet=True)
+                   if r[CHARACTER].endswith('.wallet')}
+        self.assertEqual(sources - {extractor.NO_VALUE_SOURCE}, {'Coin', 'Exchange'})
 
     def test_currency_amount_is_the_balance(self):
         out = {r[ITEM_ID]: r[AMOUNT] for r in rows(with_wallet=True)
@@ -173,6 +216,80 @@ class ValueRungTest(unittest.TestCase):
     def test_unknown_id_does_not_crash(self):
         self.assertEqual(item_value(999999999, False, items_dict(), prices_dict()),
                          ('', extractor.NO_VALUE_SOURCE))
+
+
+class CurrencyValueTest(unittest.TestCase):
+    """Two currencies have a live number. The other 78 do not, and stay blank."""
+
+    def test_coin_needs_no_rate(self):
+        self.assertEqual(currency_value(COIN), (format_coin(1), 'Coin'))
+
+    def test_gem_needs_a_rate(self):
+        self.assertEqual(currency_value(GEM, GEM_RATE), (format_coin(GEM_RATE), 'Exchange'))
+        self.assertEqual(currency_value(GEM, None), ('', extractor.NO_VALUE_SOURCE))
+        self.assertEqual(currency_value(GEM, 0), ('', extractor.NO_VALUE_SOURCE))
+
+    def test_every_other_currency_is_blank_whatever_the_rate(self):
+        # Karma, Laurel, the WvW Skirmish Claim Ticket, Unbound and Volatile Magic,
+        # Research Note - the six she named that the API will not price. A rate being
+        # in hand must not leak into any of them.
+        for cid in (2, 3, 26, 32, 45, 61):
+            self.assertEqual(currency_value(cid, GEM_RATE),
+                             ('', extractor.NO_VALUE_SOURCE), f'currency {cid}')
+
+    def test_colliding_item_ids_do_not_reach_the_item_rungs(self):
+        # Currency 4 is Gem; item 4 is the Assassin Transform Weapon. Currency 61 is a
+        # Research Note; item 61 is a Spineguard. A wallet row is priced as a currency.
+        self.assertEqual(currency_value(TRANSFORM, GEM_RATE)[1], 'Exchange')
+        self.assertEqual(currency_value(SPINEGUARD, GEM_RATE),
+                         ('', extractor.NO_VALUE_SOURCE))
+
+
+class GemRateFetchTest(unittest.TestCase):
+    """The one API call this feature adds. It must never kill a run."""
+
+    class _Exchange:
+        def __init__(self, reply=None, error=None):
+            self.reply, self.error, self.asked = reply, error, []
+
+        def get(self, quantity):
+            self.asked.append(quantity)
+            if self.error:
+                raise self.error
+            return self.reply
+
+    class _Client:
+        def __init__(self, exchange):
+            self.commerceexchangegems = exchange
+
+    def rate_for(self, balance, reply=None, error=None):
+        exchange = self._Exchange(reply, error)
+        rate = extractor.get_gem_rate(self._Client(exchange), balance)
+        return rate, exchange.asked
+
+    def test_asks_for_her_own_balance(self):
+        # The rate moves with quantity, so a sample size would answer a question
+        # nobody asked.
+        rate, asked = self.rate_for(800, {'coins_per_gem': GEM_RATE, 'quantity': 1})
+        self.assertEqual(rate, GEM_RATE)
+        self.assertEqual(asked, [800])
+
+    def test_a_balance_below_the_floor_is_not_asked_about(self):
+        # /v2/commerce/exchange/gems answers 'too few gems' under 2, so an empty or
+        # nearly empty wallet must not generate the call at all.
+        for balance in (0, 1):
+            rate, asked = self.rate_for(balance, {'coins_per_gem': GEM_RATE})
+            self.assertIsNone(rate)
+            self.assertEqual(asked, [], f'called the exchange for {balance} gems')
+
+    def test_http_failure_yields_no_rate_rather_than_raising(self):
+        response = mock.Mock(status_code=503)
+        rate, _ = self.rate_for(800, error=HTTPError('down', response=response))
+        self.assertIsNone(rate)
+
+    def test_a_zero_or_absent_rate_is_no_rate(self):
+        self.assertIsNone(self.rate_for(800, {'coins_per_gem': 0})[0])
+        self.assertIsNone(self.rate_for(800, {})[0])
 
 
 class BindingAggregationTest(unittest.TestCase):

@@ -20,6 +20,15 @@ def display_readme():
 TP_FEE_MULTIPLIER = 0.85  # 5% listing fee + 10% exchange fee, both taken out of the seller's cut
 NO_VALUE_SOURCE = '-'
 
+# Currency ids, from /v2/currencies. Not item ids - the two namespaces share the
+# integers and most of them mean different things in each.
+COIN_CURRENCY_ID = 1
+GEM_CURRENCY_ID = 4
+
+# /v2/commerce/exchange/gems refuses quantity 1 with 'too few gems' and quantity 0
+# with 'ErrBadParam'. Measured 2026-12-23; 2 is the smallest it will answer.
+GEM_EXCHANGE_MINIMUM = 2
+
 # Column order is part of the output contract - mom's sheet formulas point at positions.
 COLUMNS = ['Account Name', 'Character Name', 'Amount', 'Item ID',
            'Item Name', 'Value', 'Source', 'Description']
@@ -97,6 +106,29 @@ def batch_get_prices(gg, item_ids, chunk_size=200):
     return prices
 
 
+def get_gem_rate(gg, gem_balance):
+    """Coins she would be paid for one gem, priced at the size of her own balance.
+
+    The exchange rate moves with quantity, so asking for her balance gives the rate
+    she would actually get rather than a sample one. This is the *selling* direction -
+    what the Black Lion pays her for gems - which is the same side of the spread the
+    item rows use. Buying gems costs about 46% more per gem; that number answers a
+    different question and is not what the Value column means.
+
+    Returns None rather than raising. A failed exchange call means a blank gem row,
+    not a dead run - same stance as the price lookup above.
+    """
+    if gem_balance < GEM_EXCHANGE_MINIMUM:
+        return None
+    try:
+        reply = gg.commerceexchangegems.get(quantity=gem_balance)
+    except HTTPError as e:
+        print(f"WARNING: gem exchange rate lookup failed, leaving the gem row unvalued: {e}")
+        return None
+    rate = reply.get('coins_per_gem', 0)
+    return rate if rate > 0 else None
+
+
 def format_coin(copper):
     # 1 gold is exactly 10000 copper, so gold as a 4-decimal number reads off as gold.silver+copper
     return f"{copper / 10000:.4f}"
@@ -112,6 +144,23 @@ def item_value(oo, bound, items_dict, prices):
     vendor_value = ii.get('vendor_value', 0)
     if vendor_value > 0 and 'NoSell' not in ii.get('flags', []):
         return format_coin(vendor_value), 'Vendor'
+    return '', NO_VALUE_SOURCE
+
+
+def currency_value(cid, gem_rate=None):
+    """What one unit of a wallet currency is worth in gold, where that is knowable.
+
+    Only two of them are. Coin *is* copper, and the Value column is per unit, so one
+    coin is a ten-thousandth of a gold. Gem has a published exchange rate. Every other
+    currency - karma, laurels, the skirmish ticket, unbound and volatile magic,
+    research notes - buys things, but nothing the API publishes says what in coin:
+    /v2/currencies carries no value field and /v2/vendors is switched off. Those stay
+    blank rather than carrying a hand-written guess. Decided 2026-12-23.
+    """
+    if cid == COIN_CURRENCY_ID:
+        return format_coin(1), 'Coin'
+    if cid == GEM_CURRENCY_ID and gem_rate:
+        return format_coin(gem_rate), 'Exchange'
     return '', NO_VALUE_SOURCE
 
 
@@ -147,7 +196,7 @@ def get_value(wallet, id):
 
 def build_rows(account_name, inv_groups, char_invs, items_dict, prices, item_ids,
                id_filter=None, dump_all=False, wallet=None, currencies=None,
-               hide_empty=False, verbosity=False):
+               gem_rate=None, hide_empty=False, verbosity=False):
     """Turn one account's already-fetched data into CSV rows.
 
     Pure: no API calls, no file IO, no clock. Everything that decides what lands in
@@ -164,6 +213,8 @@ def build_rows(account_name, inv_groups, char_invs, items_dict, prices, item_ids
                   with neither flag given, storage is dumped whole but the character
                   loop has no ids to walk and so contributes nothing.
     wallet/currencies: the two /v2 wallet payloads, or None to leave the wallet out
+    gem_rate:     coins per gem from the exchange, or None to leave the gem row blank.
+                  Passed in rather than fetched, because this function makes no calls.
     hide_empty:   drop rows whose Amount is 0. The filtered character loop emits a row
                   per requested id per character whether or not that character holds
                   any, so a hunt across 40 characters is mostly zeros; this turns the
@@ -183,10 +234,13 @@ def build_rows(account_name, inv_groups, char_invs, items_dict, prices, item_ids
             nn = ccc['name']
             dd = ccc.get('description', '')
             if nn:
-                # Currencies have no trading post or vendor price
+                # Currencies are not items, so item_value cannot be asked - a wallet id
+                # is a different namespace sharing the same column. Coin and Gem have a
+                # live number; the rest have none anywhere.
+                xx, zz = currency_value(oo, gem_rate)
                 if verbosity:
-                    print("Adding element:", [account_name, vv, ww, oo, nn, '', NO_VALUE_SOURCE, dd])
-                rows.append([account_name, vv, ww, oo, nn, '', NO_VALUE_SOURCE, dd])
+                    print("Adding element:", [account_name, vv, ww, oo, nn, xx, zz, dd])
+                rows.append([account_name, vv, ww, oo, nn, xx, zz, dd])
 
     for vv, ss in char_invs:
         if ss is None:
@@ -301,6 +355,8 @@ def main():
     result = []
     prices = {}            # item id -> trading post price, shared across accounts
     priced_ids = set()     # ids already looked up, tradable or not
+    gem_rates = {}         # gem balance -> coins per gem; the rate moves with quantity,
+                           # so it is keyed by balance rather than fetched per account
     for aaa in api_keys:
         gg = GuildWars2Client(api_key=aaa)
         jj = gg.account.get()['name']
@@ -366,14 +422,19 @@ def main():
         # Phase 5: fetch the wallet, if asked, then hand everything to build_rows
         wallet = None
         all_currencies = None
+        gem_rate = None
         if get_wallet:
             wallet = gg.accountwallet.get()
             all_currencies = gg.currencies.get(ids=gg.currencies.get())
+            gem_balance = get_value(wallet, GEM_CURRENCY_ID)
+            if gem_balance not in gem_rates:
+                gem_rates[gem_balance] = get_gem_rate(gg, gem_balance)
+            gem_rate = gem_rates[gem_balance]
 
         account_rows = build_rows(jj, inv_groups, char_invs, items_dict, prices, item_ids,
                                   id_filter=id_filter, dump_all=get_unfiltered,
                                   wallet=wallet, currencies=all_currencies,
-                                  verbosity=verbosity)
+                                  gem_rate=gem_rate, verbosity=verbosity)
         if hide_empty:
             # Say how many rows were suppressed, so a short report is not a mystery
             kept = drop_empty(account_rows)

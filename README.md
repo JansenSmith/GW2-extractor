@@ -97,8 +97,15 @@ Multiply by `Amount` for what a stack is worth.
   taken off, so it is what you would actually pocket.
 - `Vendor` - the item cannot be listed on the trading post (or this copy is bound), but a merchant
   will buy it. No fee applies, so the number is raw.
-- `-` - no value: the item can be neither sold on the trading post nor vendored. Wallet currencies
-  are always `-`, since they are not items and have no price.
+- `Coin` - a wallet row for Coin. Coin *is* copper, so one of it is `0.0001` gold and `Amount`
+  times `Value` is simply the gold in the wallet.
+- `Exchange` - a wallet row for Gem, priced from the Black Lion gem-to-coin exchange rate, in the
+  selling direction, asked for at the size of the balance being reported. The rate moves with
+  quantity and with the hour, so two runs can disagree.
+- `-` - no value: the item can be neither sold on the trading post nor vendored. Every wallet
+  currency other than Coin and Gem is `-`: karma, laurels, the WvW skirmish claim ticket, the
+  magics, research notes and the rest buy things, but nothing the API publishes says what they
+  are worth in gold, so the column stays blank rather than carrying a guess.
 
 ## Tests
 

@@ -10,6 +10,10 @@ Split by design:
   * Authenticated endpoints (account, characters, bank, materials, shared, wallet) are
     *hand-written* below. A recording of those would put mom's account name, character
     names and inventory into git.
+  * The gem exchange rate is public but *not* recorded. It moves hour to hour, so a
+    fixture would produce a diff on every re-record while proving nothing about shape.
+    The shape - two integers, `coins_per_gem` and `quantity` - was verified live on
+    2026-12-23; GEM_RATE below is one real reading from that day.
 """
 
 import copy
@@ -71,6 +75,10 @@ CHARACTERS = {
 WALLET = [{'id': 1, 'value': 123456}, {'id': 2, 'value': 98765},
           {'id': 4, 'value': 800}, {'id': 61, 'value': 42}]
 
+# Coins per gem, selling direction, as /v2/commerce/exchange/gems answered on
+# 2026-12-23. Any gem balance at or above the endpoint's floor gets this back.
+GEM_RATE = 3011
+
 
 class _Endpoint:
     def __init__(self, fn):
@@ -97,6 +105,7 @@ class FakeClient:
         self.charactersinventory = _Endpoint(lambda name: copy.deepcopy(CHARACTERS[name]))
         self.items = _Endpoint(self._items)
         self.commerceprices = _Endpoint(self._prices)
+        self.commerceexchangegems = _Endpoint(self._exchange_gems)
         self.currencies = _Endpoint(self._currencies)
 
     @staticmethod
@@ -108,6 +117,15 @@ class FakeClient:
         # Untradable ids are absent from the reply rather than zeroed - that absence is
         # how the script knows an item cannot be listed. Recorded live as HTTP 206.
         return [copy.deepcopy(PRICES[i]) for i in ids if i in PRICES]
+
+    @staticmethod
+    def _exchange_gems(quantity):
+        # The real endpoint refuses anything under GEM_EXCHANGE_MINIMUM gems; the
+        # script is supposed to never ask in that case, so asking is a bug worth
+        # failing loudly on rather than a shape to emulate.
+        if quantity < extractor.GEM_EXCHANGE_MINIMUM:
+            raise AssertionError(f'asked the exchange for {quantity} gems, below the floor')
+        return {'coins_per_gem': GEM_RATE, 'quantity': GEM_RATE * quantity}
 
     @staticmethod
     def _currencies(ids=None):

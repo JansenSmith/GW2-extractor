@@ -14,7 +14,8 @@ import os
 import tempfile
 import unittest
 
-from .harness import ACCOUNT_NAME, CURRENCIES, ECTO, SHINY, SHINY_NAME, extractor, run_extractor
+from .harness import (ACCOUNT_NAME, CURRENCIES, ECTO, GEM_RATE, SHINY, SHINY_NAME,
+                      extractor, run_extractor)
 
 
 class BaublesOnlyTest(unittest.TestCase):
@@ -133,6 +134,27 @@ class UnfilteredStillHasEverythingTest(unittest.TestCase):
 
     def test_decoy_items_present(self):
         self.assertIn(str(ECTO), {r['Item ID'] for r in self.rows})
+
+    def test_wallet_gold_and_gems_are_valued_end_to_end(self):
+        # main() has to fetch the rate and thread it down to the wallet loop. This is
+        # the only test that exercises that wiring rather than build_rows alone.
+        wallet = {r['Item ID']: r for r in self.rows
+                  if r['Character Name'].endswith('.wallet')}
+        coin = wallet[str(extractor.COIN_CURRENCY_ID)]
+        self.assertEqual((coin['Value'], coin['Source']),
+                         (extractor.format_coin(1), 'Coin'))
+        gem = wallet[str(extractor.GEM_CURRENCY_ID)]
+        self.assertEqual((gem['Value'], gem['Source']),
+                         (extractor.format_coin(GEM_RATE), 'Exchange'))
+
+    def test_the_other_wallet_currencies_stay_blank(self):
+        blank = {r['Item ID']: (r['Value'], r['Source']) for r in self.rows
+                 if r['Character Name'].endswith('.wallet')
+                 and int(r['Item ID']) not in (extractor.COIN_CURRENCY_ID,
+                                               extractor.GEM_CURRENCY_ID)}
+        self.assertTrue(blank, 'fixture has no unvalued currency left to check')
+        for cid, cell in blank.items():
+            self.assertEqual(cell, ('', extractor.NO_VALUE_SOURCE), f'currency {cid}')
 
 
 if __name__ == '__main__':
