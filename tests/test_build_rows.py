@@ -10,7 +10,7 @@ Row layout, used throughout:
 import unittest
 from unittest import mock
 
-from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError, HTTPError, Timeout
 
 from .harness import (ACCOUNT_NAME, BANK, CHARACTERS, CURRENCIES, ECTO, ETERNITY,
                       GEM_RATE, MATERIALS, MINI, SHARED, SHINY, SHINY_NAME, SPINEGUARD,
@@ -286,6 +286,19 @@ class GemRateFetchTest(unittest.TestCase):
         response = mock.Mock(status_code=503)
         rate, _ = self.rate_for(800, error=HTTPError('down', response=response))
         self.assertIsNone(rate)
+
+    def test_transport_failure_yields_no_rate_rather_than_raising(self):
+        # A dropped connection and a read timeout are NOT HTTPError subclasses, so a
+        # guard on status errors alone let either one kill the whole run. Found
+        # 2026-12-23 after the feature had already been pushed; the run walks every
+        # character for several minutes, so losing it to one optional call is the
+        # expensive failure.
+        for error in (ConnectionError('connection reset by peer'),
+                      Timeout('read timed out')):
+            with self.subTest(error=type(error).__name__):
+                rate, asked = self.rate_for(800, error=error)
+                self.assertIsNone(rate)
+                self.assertEqual(asked, [800])
 
     def test_a_zero_or_absent_rate_is_no_rate(self):
         self.assertIsNone(self.rate_for(800, {'coins_per_gem': 0})[0])

@@ -1,6 +1,6 @@
 import pandas as pd
 from gw2api import GuildWars2Client
-from requests.exceptions import HTTPError
+from requests.exceptions import HTTPError, RequestException
 import time
 import argparse
 import sys
@@ -115,14 +115,20 @@ def get_gem_rate(gg, gem_balance):
     item rows use. Buying gems costs about 46% more per gem; that number answers a
     different question and is not what the Value column means.
 
-    Returns None rather than raising. A failed exchange call means a blank gem row,
-    not a dead run - same stance as the price lookup above.
+    Returns None rather than raising, for *any* request failure - a bad status, a
+    dropped connection, a timeout. One blank gem row is worth far less than the whole
+    run, and this call is the only reason a wallet fetch touches the network twice.
+
+    Deliberately wider than the price lookup above, which catches status errors only.
+    That one unprices up to 200 items per failed chunk, and a report that quietly
+    shows 200 tradable items as having no price looks complete while being wrong -
+    there, dying is the better failure. Here the blast radius is a single cell.
     """
     if gem_balance < GEM_EXCHANGE_MINIMUM:
         return None
     try:
         reply = gg.commerceexchangegems.get(quantity=gem_balance)
-    except HTTPError as e:
+    except RequestException as e:
         print(f"WARNING: gem exchange rate lookup failed, leaving the gem row unvalued: {e}")
         return None
     rate = reply.get('coins_per_gem', 0)
